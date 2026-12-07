@@ -51,12 +51,32 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
         super().__init__(hass, _LOGGER, name=DOMAIN,
                          update_interval=timedelta(seconds=interval),
                          config_entry=entry)          # B4: first_refresh 需要
-        self.address = address.lower()
+        # HA/habluetooth 用广播原始大小写(通常大写)作字典 key，精确匹配不归一化。
+        # 保留原样，查询时再做大小写容错（见 _find_device）。
+        self.address = address
         self.low_battery = low_battery
         self.status = Status()
         self._last_seen: datetime | None = None
         self._last_refresh_req: datetime | None = None
         self._notified_low = False
+
+    def _find_device(self):
+        """大小写容错地取 BLEDevice。
+
+        habluetooth 以 service_info.address 原样为 key（MAC 通常大写），
+        不做归一化；用户配置可能大小写不同，故逐个变体尝试。
+        """
+        addr = self.address
+        variants = {addr, addr.upper(), addr.lower()}
+        for a in variants:
+            if dev := async_ble_device_from_address(self.hass, a, connectable=True):
+                return dev
+        # connectable 拿不到时退一步用非连接过滤（仅诊断可见性）
+        for a in variants:
+            if dev := async_ble_device_from_address(self.hass, a, connectable=False):
+                _LOGGER.debug("设备 %s 可见但非 connectable（Proxy 可能不支持连接）", a)
+                return dev
+        return None
 
     # ── 在线判定（公开属性，供实体使用，B6）─────────────────────────
     @property
@@ -87,7 +107,7 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
 
     # ── 核心查询 ────────────────────────────────────────────────────
     async def _async_update_data(self) -> Status:
-        dev = async_ble_device_from_address(self.hass, self.address, connectable=True)
+        dev = self._find_device()
         if dev is None:
             raise UpdateFailed(
                 "耳机不可达（关机或超出 Proxy 范围）" if self._adv_seen()
@@ -133,7 +153,7 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
 
     # ── 写命令（B7: 转成 HomeAssistantError）───────────────────────
     async def async_write_command(self, frame: bytes) -> None:
-        dev = async_ble_device_from_address(self.hass, self.address, connectable=True)
+        dev = self._find_device()
         if dev is None:
             raise HomeAssistantError("耳机不可见，无法下发命令")
         try:
@@ -168,11 +188,13 @@ async def async_setup_entry(hass: HomeAssistant, entry) -> bool:
     low = int(opts.get(CONF_LOW_BATTERY, DEFAULT_LOW_BATTERY))
     coord = W820NbCoordinator(hass, entry, address, interval, low)
 
-    unsub: CALLBACK_TYPE = async_register_callback(
-        hass, coord.on_advertisement, {"address": address},
-        BluetoothScanningMode.PASSIVE,
-    )
-    entry.async_on_unload(unsub)
+    # matcher 用精确字符串匹配（match.py:375），HA 广播地址为 MAC 大写形式；
+    # 同时注册大小写变体，避免用户配置大小写不同导致回调不触发。
+    for variant in {address, address.upper(), address.lower()}:
+        entry.async_on_unload(async_register_callback(
+            hass, coord.on_advertisement, {"address": variant},
+            BluetoothScanningMode.PASSIVE,
+        ))
 
     await coord.async_config_entry_first_refresh()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coord
