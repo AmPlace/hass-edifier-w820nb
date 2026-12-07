@@ -31,7 +31,8 @@ from homeassistant.components.persistent_notification import async_create as pn_
 
 from .const import (DOMAIN, DEFAULT_INTERVAL, DEFAULT_LOW_BATTERY,
                     CONF_INTERVAL, CONF_LOW_BATTERY, ADV_TIMEOUT_S,
-                    MIN_REFRESH_GAP_S, NOTIFY_TIMEOUT_S)
+                    MIN_REFRESH_GAP_S, NOTIFY_TIMEOUT_S,
+                    CONNECT_RETRIES, RETRY_BACKOFF_S)
 from .edifier_protocol import (
     WRITE_UUID, NOTIFY_UUID, CMD_BATTERY, CMD_ANC_AMBIENT, CMD_FIRMWARE,
     CMD_GAME, build_request, parse_notify, Status,
@@ -115,6 +116,23 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
             )
         self._last_seen = datetime.now()
 
+        # 已知 ESP32-C6 ESPHome 2026.9.x 有间歇性 GATT 连接失败(esphome#19449)，
+        # 故对连接做有限重试（2 次，指数退避），非无限重试避免占满连接槽。
+        last_err: Exception | None = None
+        for attempt in range(CONNECT_RETRIES):
+            try:
+                return await self._read_once(dev)
+            except UpdateFailed:
+                raise
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                if attempt < CONNECT_RETRIES - 1:
+                    _LOGGER.debug("连接失败(第%d次)，%.1fs 后重试: %s",
+                                  attempt + 1, RETRY_BACKOFF_S * (attempt + 1), e)
+                    await asyncio.sleep(RETRY_BACKOFF_S * (attempt + 1))
+        raise UpdateFailed(f"读取耳机失败(已重试{CONNECT_RETRIES}次): {last_err}")
+
+    async def _read_once(self, dev) -> Status:
         try:
             async with BleakClient(dev, timeout=10) as client:
                 got = Status()
@@ -142,14 +160,16 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
                 await client.stop_notify(NOTIFY_UUID)
 
                 if got.battery_pct is None:
-                    raise UpdateFailed("未收到有效应答（协议/连接异常）")
+                    # 连接成功但无有效应答：属协议/固件层问题，重试无意义
+                    raise UpdateFailed("已连接但未收到有效应答（协议不匹配？）")
                 self.status = got
                 self._check_low_battery(got.battery_pct)
                 return got
         except UpdateFailed:
             raise
-        except Exception as e:  # noqa: BLE001
-            raise UpdateFailed(f"读取耳机失败: {e}") from e
+        except Exception:
+            # 连接类异常原样抛出，交由外层重试（应对 ESP32-C6 间歇 GATT 失败）
+            raise
 
     # ── 写命令（B7: 转成 HomeAssistantError）───────────────────────
     async def async_write_command(self, frame: bytes) -> None:
