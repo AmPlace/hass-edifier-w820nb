@@ -58,16 +58,22 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
             self.hass.async_create_task(self.async_request_refresh())
 
     def _is_offline(self) -> bool:
-        return self._last_seen is None or (
-            datetime.now() - self._last_seen
-        ).total_seconds() > ADV_TIMEOUT_S
+        # 从未见过广播(None)时不可预判离线——首次刷新早于广播到达，交给连接逻辑判断
+        if self._last_seen is None:
+            return False
+        return (datetime.now() - self._last_seen).total_seconds() > ADV_TIMEOUT_S
 
     async def _async_update_data(self) -> Status:
-        if self._is_offline():
-            raise UpdateFailed("耳机广播不可见（可能关机/超出 Proxy 范围）")
+        # 以"能否拿到 BLE 设备"为在线权威判据，不依赖广播回调时序
         dev = async_ble_device_from_address(self.hass, self.address, connectable=True)
         if dev is None:
-            raise UpdateFailed(f"蓝牙设备未发现: {self.address}")
+            # 拿不到设备：若曾见过且已超时则判定关机，否则视为暂不可达
+            raise UpdateFailed(
+                "耳机不可达（关机或超出 Proxy 范围）" if self._is_offline()
+                else f"蓝牙设备未发现: {self.address}"
+            )
+        # 设备可见即在线，刷新在线时间戳
+        self._last_seen = datetime.now()
         try:
             async with BleakClient(dev, timeout=10) as client:
                 got = Status()
