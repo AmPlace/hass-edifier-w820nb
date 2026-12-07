@@ -5,7 +5,7 @@ from homeassistant.components.button import ButtonEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, MAC_ADDRESS
+from .const import DOMAIN
 
 
 async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddEntitiesCallback):
@@ -22,7 +22,8 @@ class RefreshButton(ButtonEntity):
 
     @property
     def device_info(self):
-        return {"identifiers": {(DOMAIN, MAC_ADDRESS)}}
+        return {"identifiers": {(DOMAIN, self.coord.address)},
+                "name": "EDIFIER W820NB", "manufacturer": "Edifier", "model": "W820NB"}
 
     async def async_press(self) -> None:
         await self.coord.async_request_refresh()

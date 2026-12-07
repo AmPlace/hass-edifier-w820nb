@@ -5,7 +5,7 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, MAC_ADDRESS
+from .const import DOMAIN
 from .edifier_protocol import build_set_game
 
 
@@ -23,7 +23,8 @@ class GameSwitch(SwitchEntity):
 
     @property
     def device_info(self):
-        return {"identifiers": {(DOMAIN, MAC_ADDRESS)}}
+        return {"identifiers": {(DOMAIN, self.coord.address)},
+                "name": "EDIFIER W820NB", "manufacturer": "Edifier", "model": "W820NB"}
 
     @property
     def is_on(self):

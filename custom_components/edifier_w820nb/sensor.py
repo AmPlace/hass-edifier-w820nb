@@ -7,7 +7,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, DEFAULT_NAME, MAC_ADDRESS
+from .const import DOMAIN, DEFAULT_NAME
 from . import W820NbCoordinator
 
 # ANC mode 编码（命令审计 L2 确认，docs/command-audit.md）：
@@ -31,8 +31,8 @@ class _Base(CoordinatorEntity[W820NbCoordinator]):
 
     @property
     def device_info(self):
-        return {"identifiers": {(DOMAIN, MAC_ADDRESS)}, "name": DEFAULT_NAME,
-                "manufacturer": "Edifier", "model": "W820NB"}
+        return {"identifiers": {(DOMAIN, self.coordinator.address)},
+                "name": DEFAULT_NAME, "manufacturer": "Edifier", "model": "W820NB"}
 
 
 class W820Battery(_Base):

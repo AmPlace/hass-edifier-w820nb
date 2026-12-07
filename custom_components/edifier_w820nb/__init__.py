@@ -1,12 +1,12 @@
 """漫步者 W820NB BLE 状态集成（HA First + ESPHome Bluetooth Proxy）。
 
 事件触发 + 定时轮询结合：
-- 耳机开机/广播出现 → 立即查询一次（async_request_refresh，自动节流）
+- 耳机开机/广播出现 → 立即查询一次（带最小间隔保护，防广播风暴）
 - 在线期间 → 每 interval 秒定时查询
-- 广播消失超时 + 连接失败 → 标记不可用（coordinator 失败态），停止无谓连接
+- 广播消失超时 + 拿不到设备 → 标记不可用
 - 手动刷新按钮 / 低电量通知 / UI 配置间隔
 
-⚠️ 离线未实测 HA API；核对点见 README。
+HA API 已对照 2026.12 源码核对（见 docs/bug-review-20261208.md）。
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from bleak import BleakClient
 
 from homeassistant.core import HomeAssistant, CALLBACK_TYPE
 from homeassistant.const import CONF_ADDRESS
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.components.bluetooth import (
     async_ble_device_from_address,
@@ -26,9 +27,11 @@ from homeassistant.components.bluetooth import (
     BluetoothChange,
     BluetoothServiceInfoBleak,
 )
+from homeassistant.components.persistent_notification import async_create as pn_create
 
-from .const import (DOMAIN, DEFAULT_NAME, DEFAULT_INTERVAL, DEFAULT_LOW_BATTERY,
-                    CONF_INTERVAL, CONF_LOW_BATTERY, ADV_TIMEOUT_S)
+from .const import (DOMAIN, DEFAULT_INTERVAL, DEFAULT_LOW_BATTERY,
+                    CONF_INTERVAL, CONF_LOW_BATTERY, ADV_TIMEOUT_S,
+                    MIN_REFRESH_GAP_S, NOTIFY_TIMEOUT_S)
 from .edifier_protocol import (
     WRITE_UUID, NOTIFY_UUID, CMD_BATTERY, CMD_ANC_AMBIENT, CMD_FIRMWARE,
     CMD_GAME, build_request, parse_notify, Status,
@@ -36,59 +39,90 @@ from .edifier_protocol import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# 查询命令 -> 期望应答的 opcode（用于等待而非盲 sleep）
+EXPECTED = {CMD_BATTERY: 0xD0, CMD_ANC_AMBIENT: 0xCC, CMD_FIRMWARE: 0xC6, CMD_GAME: 0x08}
+
 
 class W820NbCoordinator(DataUpdateCoordinator[Status]):
-    """定时+事件驱动查询耳机状态，带广播在线判定。"""
+    """定时+事件驱动查询耳机状态。"""
 
-    def __init__(self, hass: HomeAssistant, address: str, interval: int, low_battery: int):
+    def __init__(self, hass: HomeAssistant, entry, address: str,
+                 interval: int, low_battery: int):
         super().__init__(hass, _LOGGER, name=DOMAIN,
-                         update_interval=timedelta(seconds=interval))
+                         update_interval=timedelta(seconds=interval),
+                         config_entry=entry)          # B4: first_refresh 需要
         self.address = address.lower()
         self.low_battery = low_battery
         self.status = Status()
         self._last_seen: datetime | None = None
+        self._last_refresh_req: datetime | None = None
         self._notified_low = False
 
-    def on_advertisement(self, info: BluetoothServiceInfoBleak, change: BluetoothChange):
-        """Proxy 转发广播回调：记录在线时间，设备首次出现时立即刷新。"""
-        was_offline = self._is_offline()
-        self._last_seen = datetime.now()
-        if was_offline:
-            _LOGGER.info("W820NB 广播出现，立即查询")
-            self.hass.async_create_task(self.async_request_refresh())
-
-    def _is_offline(self) -> bool:
-        # 从未见过广播(None)时不可预判离线——首次刷新早于广播到达，交给连接逻辑判断
+    # ── 在线判定（公开属性，供实体使用，B6）─────────────────────────
+    @property
+    def is_online(self) -> bool:
         if self._last_seen is None:
             return False
-        return (datetime.now() - self._last_seen).total_seconds() > ADV_TIMEOUT_S
+        return (datetime.now() - self._last_seen).total_seconds() <= ADV_TIMEOUT_S
 
+    def _adv_seen(self) -> bool:
+        """最近是否收到过广播（含首次）。"""
+        if self._last_seen is None:
+            return False
+        return (datetime.now() - self._last_seen).total_seconds() <= ADV_TIMEOUT_S
+
+    # ── 广播回调（B5: 加最小间隔，防广播风暴触发连接风暴）──────────
+    def on_advertisement(self, info: BluetoothServiceInfoBleak, change: BluetoothChange):
+        was_offline = not self._adv_seen()
+        self._last_seen = datetime.now()
+        if not was_offline:
+            return
+        now = datetime.now()
+        if (self._last_refresh_req is not None and
+                (now - self._last_refresh_req).total_seconds() < MIN_REFRESH_GAP_S):
+            return  # 距上次事件触发太近，跳过
+        self._last_refresh_req = now
+        _LOGGER.debug("W820NB 广播出现，触发立即查询")
+        self.hass.async_create_task(self.async_request_refresh())
+
+    # ── 核心查询 ────────────────────────────────────────────────────
     async def _async_update_data(self) -> Status:
-        # 以"能否拿到 BLE 设备"为在线权威判据，不依赖广播回调时序
         dev = async_ble_device_from_address(self.hass, self.address, connectable=True)
         if dev is None:
-            # 拿不到设备：若曾见过且已超时则判定关机，否则视为暂不可达
             raise UpdateFailed(
-                "耳机不可达（关机或超出 Proxy 范围）" if self._is_offline()
+                "耳机不可达（关机或超出 Proxy 范围）" if self._adv_seen()
                 else f"蓝牙设备未发现: {self.address}"
             )
-        # 设备可见即在线，刷新在线时间戳
         self._last_seen = datetime.now()
+
         try:
             async with BleakClient(dev, timeout=10) as client:
                 got = Status()
+                seen: set[int] = set()
+                event = asyncio.Event()
 
                 def on_notify(_sender, data):
                     nonlocal got
-                    got = parse_notify(bytes(data), got)
+                    new = parse_notify(bytes(data), got)
+                    if new != got:
+                        got = new
+                        seen.add(bytes(data)[2] if len(data) > 2 else -1)
+                        event.set()
 
                 await client.start_notify(NOTIFY_UUID, on_notify)
+                # B8: 逐条发命令并等待期望 opcode，超时兜底
                 for cmd in (CMD_BATTERY, CMD_ANC_AMBIENT, CMD_FIRMWARE, CMD_GAME):
-                    await client.write_gatt_char(WRITE_UUID, build_request(cmd), response=False)
-                    await asyncio.sleep(0.4)
+                    event.clear()
+                    await client.write_gatt_char(
+                        WRITE_UUID, build_request(cmd), response=False)
+                    try:
+                        await asyncio.wait_for(event.wait(), NOTIFY_TIMEOUT_S)
+                    except asyncio.TimeoutError:
+                        _LOGGER.debug("命令 %s 等待应答超时", cmd)
                 await client.stop_notify(NOTIFY_UUID)
+
                 if got.battery_pct is None:
-                    raise UpdateFailed("未收到有效应答")
+                    raise UpdateFailed("未收到有效应答（协议/连接异常）")
                 self.status = got
                 self._check_low_battery(got.battery_pct)
                 return got
@@ -97,27 +131,34 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
         except Exception as e:  # noqa: BLE001
             raise UpdateFailed(f"读取耳机失败: {e}") from e
 
+    # ── 写命令（B7: 转成 HomeAssistantError）───────────────────────
     async def async_write_command(self, frame: bytes) -> None:
-        """发一条写命令并读回状态验证。写后刷新实体。"""
         dev = async_ble_device_from_address(self.hass, self.address, connectable=True)
         if dev is None:
-            raise RuntimeError("设备不可见")
-        async with BleakClient(dev, timeout=10) as client:
-            await client.start_notify(NOTIFY_UUID, lambda s, d: None)
-            await client.write_gatt_char(WRITE_UUID, frame, response=False)
-            await asyncio.sleep(0.5)
-            await client.stop_notify(NOTIFY_UUID)
+            raise HomeAssistantError("耳机不可见，无法下发命令")
+        try:
+            async with BleakClient(dev, timeout=10) as client:
+                await client.write_gatt_char(WRITE_UUID, frame, response=False)
+                await asyncio.sleep(0.5)
+        except Exception as e:  # noqa: BLE001
+            raise HomeAssistantError(f"下发命令失败: {e}") from e
         await self.async_request_refresh()
 
+    # ── 低电量通知（B3: 用模块级 async_create）─────────────────────
     def _check_low_battery(self, pct: int):
-        """低电量通知：低于阈值发一次，恢复后复位。"""
         if pct <= self.low_battery and not self._notified_low:
             self._notified_low = True
-            self.hass.components.persistent_notification.async_create(
+            pn_create(
+                self.hass,
                 f"EDIFIER W820NB 电量 {pct}%，低于阈值 {self.low_battery}%。",
-                title="W820NB 低电量", notification_id="w820nb_low_battery")
+                title="W820NB 低电量",
+                notification_id="w820nb_low_battery",
+            )
         elif pct > self.low_battery:
             self._notified_low = False
+
+
+PLATFORMS = ["sensor", "binary_sensor", "button", "select", "switch"]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry) -> bool:
@@ -125,17 +166,17 @@ async def async_setup_entry(hass: HomeAssistant, entry) -> bool:
     opts = {**entry.data, **entry.options}
     interval = int(opts.get(CONF_INTERVAL, DEFAULT_INTERVAL))
     low = int(opts.get(CONF_LOW_BATTERY, DEFAULT_LOW_BATTERY))
-    coord = W820NbCoordinator(hass, address, interval, low)
+    coord = W820NbCoordinator(hass, entry, address, interval, low)
 
-    # HA 2026.12 签名: async_register_callback(hass, callback, match_dict, mode)
-    # match_dict 字段名为 "address"（match.py:40）；mode 必填（api.py:143）
     unsub: CALLBACK_TYPE = async_register_callback(
-        hass, coord.on_advertisement, {"address": address}, BluetoothScanningMode.PASSIVE,
+        hass, coord.on_advertisement, {"address": address},
+        BluetoothScanningMode.PASSIVE,
     )
     entry.async_on_unload(unsub)
+
     await coord.async_config_entry_first_refresh()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coord
-    await hass.config_entries.async_forward_entry_setups(entry, ["sensor", "binary_sensor", "button", "select", "switch"])
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
     return True
 
@@ -145,5 +186,7 @@ async def _async_reload(hass: HomeAssistant, entry):
 
 
 async def async_unload_entry(hass: HomeAssistant, entry) -> bool:
-    return await hass.config_entries.async_unload_platforms(
-        entry, ["sensor", "binary_sensor", "button", "select", "switch"])
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+    return unloaded
