@@ -22,6 +22,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.components.bluetooth import (
     async_ble_device_from_address,
     async_register_callback,
+    BluetoothScanningMode,
     BluetoothChange,
     BluetoothServiceInfoBleak,
 )
@@ -120,9 +121,10 @@ async def async_setup_entry(hass: HomeAssistant, entry) -> bool:
     low = int(opts.get(CONF_LOW_BATTERY, DEFAULT_LOW_BATTERY))
     coord = W820NbCoordinator(hass, address, interval, low)
 
-    # HA BluetoothCallbackMatcher 字段名为 "address"（match.py:40）
+    # HA 2026.12 签名: async_register_callback(hass, callback, match_dict, mode)
+    # match_dict 字段名为 "address"（match.py:40）；mode 必填（api.py:143）
     unsub: CALLBACK_TYPE = async_register_callback(
-        hass, coord.on_advertisement, {"address": address},
+        hass, coord.on_advertisement, {"address": address}, BluetoothScanningMode.PASSIVE,
     )
     entry.async_on_unload(unsub)
     await coord.async_config_entry_first_refresh()
