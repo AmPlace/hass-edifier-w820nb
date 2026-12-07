@@ -1,0 +1,13 @@
+{
+  "domain": "edifier_w820nb",
+  "name": "EDIFIER W820NB BLE Status",
+  "codeowners": ["@AmPlace"],
+  "config_flow": true,
+  "dependencies": ["bluetooth"],
+  "documentation": "https://github.com/AmPlace/hass-edifier-w820nb",
+  "issue_tracker": "https://github.com/AmPlace/hass-edifier-w820nb/issues",
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "requirements": [],
+  "version": "0.1.0"
+}

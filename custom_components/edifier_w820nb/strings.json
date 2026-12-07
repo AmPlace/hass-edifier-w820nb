@@ -1,0 +1,21 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "EDIFIER W820NB",
+        "description": "输入耳机的 BLE MAC 地址（默认已填真机地址）。需 ESPHome Bluetooth Proxy 或 HA 蓝牙适配器可见该设备。",
+        "data": { "address": "BLE MAC 地址" }
+      }
+    },
+    "abort": { "already_configured": "该设备已配置" },
+    "options": {
+      "step": {
+        "init": {
+          "title": "W820NB 选项",
+          "description": "轮询间隔（秒）与低电量通知阈值（%）。",
+          "data": { "interval": "轮询间隔(秒)", "low_battery": "低电量阈值(%)" }
+        }
+      }
+    }
+  }
+}
