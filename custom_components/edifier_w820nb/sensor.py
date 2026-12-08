@@ -1,10 +1,12 @@
 """漫步者 W820NB 传感器实体。数据来自 coordinator 定时 GATT 查询。"""
 from __future__ import annotations
 
+import asyncio
+
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.const import PERCENTAGE
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, DEFAULT_NAME, entity_unique_id
@@ -31,6 +33,26 @@ class _Base(CoordinatorEntity[W820NbCoordinator]):
     def __init__(self, coord):
         super().__init__(coord)
         self._attr_unique_id = entity_unique_id(coord.address, self._uid_key)
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        # 首次刷新可能早于实体注册，CoordinatorEntity 不会主动写一次 state。
+        # 延迟一个事件循环 tick 后再写，确保 data 已就位、实体已进 state machine。
+        self.hass.async_create_task(self._async_write_initial_state())
+
+    async def _async_write_initial_state(self):
+        await asyncio.sleep(0)
+        self.async_schedule_update_ha_state(force_refresh=True)
+
+    @property
+    def available(self) -> bool:
+        return getattr(self.coordinator.data, "battery_pct", None) is not None
+
+    @property
+    def state(self):
+        # HA 2026.2 Entity.state 是 cached_property，会在实体初始化时缓存 None；
+        # 显式覆盖确保每次读取都取 coordinator 的最新值。
+        return self.native_value
 
     @property
     def device_info(self):
