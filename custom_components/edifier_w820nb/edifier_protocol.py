@@ -52,9 +52,19 @@ def build_set_game(on: bool) -> bytes:
 
 
 def verify_response(data: bytes) -> bool:
-    """校验 notify 帧: BB len payload csum_hi csum_lo。"""
+    """校验 notify 帧: BB len payload csum_hi csum_lo。
+
+    严格校验三点（缺一即拒，避免 BLE 分片/截断造成误解析）:
+      1. 帧头 0xBB
+      2. 长度自洽: len 字段 == 实际 payload 字节数（data[2:-2]）
+      3. checksum = 0x2019 + sum(body)
+    """
     if len(data) < 5 or data[0] != 0xBB:
         return False
+    declared = data[1]
+    actual_payload = len(data) - 4          # 去掉 BB,len,csum_hi,csum_lo
+    if declared != actual_payload:
+        return False                         # E2: len 不一致直接拒
     body = data[:-2]
     expected = checksum(body)
     actual = (data[-2] << 8) | data[-1]
@@ -64,7 +74,7 @@ def verify_response(data: bytes) -> bool:
 @dataclass(frozen=True)
 class Status:
     battery_pct: int = None
-    anc_mode: int = None        # 0=Normal/1=ANC/2=Ambient（协议推断 L4）
+    anc_mode: int = None        # 1=Normal 2=ANC(降噪) 3=Ambient(通透)，见 docs/command-audit.md
     ambient: int = None
     firmware: str = None
     game_mode: bool = None
