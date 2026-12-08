@@ -69,22 +69,28 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
         self._notified_low = False
 
     def _find_device(self):
-        """大小写容错地取 BLEDevice。
+        """大小写容错地取 connectable BLEDevice。
 
         habluetooth 以 service_info.address 原样为 key（MAC 通常大写），
         不做归一化；用户配置可能大小写不同，故逐个变体尝试。
+        只返回 connectable=True 的设备：非 connectable 设备传给
+        establish_connection 只会得到误导性的 GATT 错误，这里直接判不可达。
         """
         addr = self.address
-        # 用有序列表（大写优先，与 HA/habluetooth 存储形式一致），避免 set 无序
+        # 用有序列表（大写优先与 HA/habluetooth 存储形式一致），避免 set 无序
         variants = list(dict.fromkeys([addr.upper(), addr, addr.lower()]))
         for a in variants:
             if dev := async_ble_device_from_address(self.hass, a, connectable=True):
                 return dev
-        # connectable 拿不到时退一步用非连接过滤（仅诊断可见性）
+        # connectable 拿不到时只做诊断日志，不返回设备
+        # （ESPHome 代理需要开启 bluetooth_proxy 的 active GATT 连接，
+        #  仅被动广播转发时设备可见但连不上）
         for a in variants:
-            if dev := async_ble_device_from_address(self.hass, a, connectable=False):
-                _LOGGER.debug("设备 %s 可见但非 connectable（Proxy 可能不支持连接）", a)
-                return dev
+            if async_ble_device_from_address(self.hass, a, connectable=False):
+                _LOGGER.warning(
+                    "耳机 %s 仅以非 connectable 形式可见：请确认 ESPHome 代理已开启 "
+                    "bluetooth_proxy 的 active 连接（而非仅被动广播转发）", a)
+                break
         return None
 
     # ── 在线判定（公开属性，供实体使用，B6）─────────────────────────
