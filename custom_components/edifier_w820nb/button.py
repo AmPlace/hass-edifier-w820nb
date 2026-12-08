@@ -6,7 +6,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
+from .const import DOMAIN, entity_unique_id
 
 
 async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddEntitiesCallback):
@@ -15,12 +15,13 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddE
 
 class RefreshButton(CoordinatorEntity, ButtonEntity):
     _attr_has_entity_name = True
-    _attr_unique_id = "w820nb_refresh"
+    
     _attr_name = "Refresh now"
 
     def __init__(self, coord):
         super().__init__(coord)
         self.coord = coord
+        self._attr_unique_id = entity_unique_id(coord.address, 'refresh')
 
     @property
     def device_info(self):

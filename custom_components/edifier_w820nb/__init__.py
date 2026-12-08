@@ -16,7 +16,7 @@ from datetime import timedelta, datetime
 
 from bleak_retry_connector import (
     BleakClientWithServiceCache,
-    close_stale_connections_by_address,
+    close_stale_connections,
     establish_connection,
 )
 
@@ -61,6 +61,9 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
         self.address = address
         self.low_battery = low_battery
         self.status = Status()
+        # GATT 连接串行锁：定时轮询与写命令/手动刷新共用防止并发建连
+        # （耳机一次只接受一个 BLE 连接，并发连接会被静默丢弃导致双方超时）
+        self._ble_lock = asyncio.Lock()
         self._last_seen: datetime | None = None
         self._last_refresh_req: datetime | None = None
         self._notified_low = False
@@ -123,95 +126,99 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
 
         # 清理该地址的陈旧连接（GATT 连接失败的常见解法，HA 官方推荐做法）
         try:
-            await close_stale_connections_by_address(self.address)
+            await close_stale_connections(dev)
         except Exception as e:  # noqa: BLE001
             _LOGGER.debug("清理陈旧连接失败（忽略）: %s", e)
         # 连接重试交给 bleak_retry_connector（内置 max_attempts=4），不在此重复嵌套
         return await self._read_once(dev)
 
     async def _read_once(self, dev) -> Status:
-        try:
-            client = await establish_connection(
-                BleakClientWithServiceCache, dev, self.address,
-                max_attempts=CONNECT_ATTEMPTS, timeout=CONNECT_TIMEOUT_S,
-            )
+        async with self._ble_lock:  # B-lock: 串行化 GATT 并发连接
             try:
-                got = Status()
-                seen: set[int] = set()          # 已收到的应答 opcode
-                event = asyncio.Event()
+                client = await establish_connection(
+                    BleakClientWithServiceCache, dev, self.address,
+                    max_attempts=CONNECT_ATTEMPTS, timeout=CONNECT_TIMEOUT_S,
+                )
+                try:
+                    got = Status()
+                    seen: set[int] = set()          # 已收到的应答 opcode
+                    event = asyncio.Event()
 
-                def on_notify(_sender, data):
-                    nonlocal got
-                    raw = bytes(data)
-                    # 只接受 BB 帧；取 payload[0] 作 opcode（应答回显请求码）
-                    if len(raw) < 5 or raw[0] != 0xBB:
-                        return
-                    op = raw[2]
-                    got = parse_notify(raw, got)   # 无论值是否变化都解析
-                    seen.add(op)                    # 按 opcode 判定到达，不依赖值变化
-                    event.set()
+                    def on_notify(_sender, data):
+                        nonlocal got
+                        raw = bytes(data)
+                        # 只接受 BB 帧；取 payload[0] 作 opcode（应答回显请求码）
+                        if len(raw) < 5 or raw[0] != 0xBB:
+                            return
+                        new = parse_notify(raw, got)
+                        if new is got:
+                            return  # 校验失败或未知 opcode：不记 seen、不唤醒
+                        got = new
+                        seen.add(raw[2])  # 按 opcode 判定到达，不依赖值变化
+                        event.set()
 
-                await client.start_notify(NOTIFY_UUID, on_notify)
-                # 逐条发命令，等待"该命令对应的 opcode"到达（而非任意帧/值变化）
-                for cmd, want_op in EXPECTED.items():
-                    if want_op in seen:            # 已收到（如聚合帧）则跳过
-                        continue
-                    event.clear()
-                    await client.write_gatt_char(
-                        WRITE_UUID, build_request(cmd), response=False)
-                    try:
-                        # 等到 event 被 set 且目标 opcode 确实已到
-                        deadline = asyncio.get_running_loop().time() + NOTIFY_TIMEOUT_S
-                        while want_op not in seen:
-                            remaining = deadline - asyncio.get_running_loop().time()
-                            if remaining <= 0:
-                                raise asyncio.TimeoutError
-                            await asyncio.wait_for(event.wait(), remaining)
-                            event.clear()
-                    except asyncio.TimeoutError:
-                        _LOGGER.debug("命令 %s(期望 opcode 0x%02x) 应答超时", cmd, want_op)
-                await client.stop_notify(NOTIFY_UUID)
+                    await client.start_notify(NOTIFY_UUID, on_notify)
+                    # 逐条发命令，等待"该命令对应的 opcode"到达（而非任意帧/值变化）
+                    for cmd, want_op in EXPECTED.items():
+                        if want_op in seen:            # 已收到（如聚合帧）则跳过
+                            continue
+                        event.clear()
+                        await client.write_gatt_char(
+                            WRITE_UUID, build_request(cmd), response=False)
+                        try:
+                            # 等到 event 被 set 且目标 opcode 确实已到
+                            deadline = asyncio.get_running_loop().time() + NOTIFY_TIMEOUT_S
+                            while want_op not in seen:
+                                remaining = deadline - asyncio.get_running_loop().time()
+                                if remaining <= 0:
+                                    raise asyncio.TimeoutError
+                                await asyncio.wait_for(event.wait(), remaining)
+                                event.clear()
+                        except asyncio.TimeoutError:
+                            _LOGGER.debug("命令 %s(期望 opcode 0x%02x) 应答超时", cmd, want_op)
+                    await client.stop_notify(NOTIFY_UUID)
 
-                if got.battery_pct is None:
-                    # 连接成功但无有效应答：属协议/固件层问题，重试无意义
-                    raise UpdateFailed("已连接但未收到有效应答（协议不匹配？）")
-                self.status = got
-                self._check_low_battery(got.battery_pct)
-                return got
-            finally:
-                await client.disconnect()
-        except UpdateFailed:
-            raise
-        except Exception as e:  # noqa: BLE001
-            raise UpdateFailed(f"读取耳机失败: {e}") from e
+                    if got.battery_pct is None:
+                        # 连接成功但无有效应答：属协议/固件层问题，重试无意义
+                        raise UpdateFailed("已连接但未收到有效应答（协议不匹配？）")
+                    self.status = got
+                    self._check_low_battery(got.battery_pct)
+                    return got
+                finally:
+                    await client.disconnect()
+            except UpdateFailed:
+                raise
+            except Exception as e:  # noqa: BLE001
+                raise UpdateFailed(f"读取耳机失败: {e}") from e
 
     # ── 写命令（B7: 转成 HomeAssistantError）───────────────────────
     async def async_write_command(self, frame: bytes) -> None:
         dev = self._find_device()
         if dev is None:
             raise HomeAssistantError("耳机不可见，无法下发命令")
-        try:
-            client = await establish_connection(
-                BleakClientWithServiceCache, dev, self.address,
-                max_attempts=CONNECT_ATTEMPTS, timeout=CONNECT_TIMEOUT_S,
-            )
+        async with self._ble_lock:  # B-lock: 串行化 GATT 并发连接
             try:
-                # 订阅后再写，收集应答用于确认设备已受理（不是盲等 0.5s）
-                ack = []
-                await client.start_notify(
-                    NOTIFY_UUID, lambda _s, d: ack.append(bytes(d)))
-                await client.write_gatt_char(WRITE_UUID, frame, response=False)
-                for _ in range(10):
-                    if ack:
-                        break
-                    await asyncio.sleep(0.1)
-                if not ack:
-                    _LOGGER.warning("写命令已发送但未收到设备应答: %s", frame.hex())
-                await client.stop_notify(NOTIFY_UUID)
-            finally:
-                await client.disconnect()
-        except Exception as e:  # noqa: BLE001
-            raise HomeAssistantError(f"下发命令失败: {e}") from e
+                client = await establish_connection(
+                    BleakClientWithServiceCache, dev, self.address,
+                    max_attempts=CONNECT_ATTEMPTS, timeout=CONNECT_TIMEOUT_S,
+                )
+                try:
+                    # 订阅后再写，收集应答用于确认设备已受理（不是盲等 0.5s）
+                    ack = []
+                    await client.start_notify(
+                        NOTIFY_UUID, lambda _s, d: ack.append(bytes(d)))
+                    await client.write_gatt_char(WRITE_UUID, frame, response=False)
+                    for _ in range(10):
+                        if ack:
+                            break
+                        await asyncio.sleep(0.1)
+                    if not ack:
+                        _LOGGER.warning("写命令已发送但未收到设备应答: %s", frame.hex())
+                    await client.stop_notify(NOTIFY_UUID)
+                finally:
+                    await client.disconnect()
+            except Exception as e:  # noqa: BLE001
+                raise HomeAssistantError(f"下发命令失败: {e}") from e
         await self.async_request_refresh()
 
     # ── 低电量通知（B3: 用模块级 async_create）─────────────────────

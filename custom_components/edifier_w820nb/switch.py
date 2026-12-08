@@ -6,7 +6,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
+from .const import DOMAIN, entity_unique_id
 from .edifier_protocol import build_set_game
 
 
@@ -16,12 +16,13 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddE
 
 class GameSwitch(CoordinatorEntity, SwitchEntity):
     _attr_has_entity_name = True
-    _attr_unique_id = "w820nb_game_switch"
+    
     _attr_name = "Game mode control"
 
     def __init__(self, coord):
         super().__init__(coord)
         self.coord = coord
+        self._attr_unique_id = entity_unique_id(coord.address, 'game_switch')
 
     @property
     def device_info(self):
@@ -30,8 +31,10 @@ class GameSwitch(CoordinatorEntity, SwitchEntity):
 
     @property
     def is_on(self):
-        g = self.coord.data.game_mode if self.coord.data else None
-        return g if g is not None else False
+        # 未知(None)时返回 None → HA 显示 unknown，而非误导为"关闭"
+        if not self.coord.data:
+            return None
+        return self.coord.data.game_mode
 
     async def async_turn_on(self, **kwargs) -> None:
         await self.coord.async_write_command(build_set_game(True))

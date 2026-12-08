@@ -13,3 +13,13 @@ MAC_ADDRESS = "CC:14:B0:BA:85:F4"  # HA 实扫地址（第三段 B0）
 
 CONF_INTERVAL = "interval"
 CONF_LOW_BATTERY = "low_battery"
+
+
+def entity_unique_id(address: str, key: str) -> str:
+    """按设备 MAC 命名 unique_id，避免多台耳机实体冲突。
+
+    同一用户添加第二台设备时若 unique_id 不带 MAC，
+    后加的实体会注册失败/覆盖第一台。
+    """
+    mac = address.upper().replace(":", "")
+    return f"w820nb_{mac}_{key}"

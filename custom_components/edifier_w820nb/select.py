@@ -6,7 +6,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
+from .const import DOMAIN, entity_unique_id
 from .edifier_protocol import (build_set_anc, ANC_NORMAL, ANC_NOISE_CANCEL,
                                ANC_AMBIENT)
 
@@ -20,13 +20,14 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddE
 
 class AncSelect(CoordinatorEntity, SelectEntity):
     _attr_has_entity_name = True
-    _attr_unique_id = "w820nb_anc_select"
+    
     _attr_name = "ANC mode control"
     _attr_options = list(OPTION_TO_MODE)
 
     def __init__(self, coord):
         super().__init__(coord)
         self.coord = coord
+        self._attr_unique_id = entity_unique_id(coord.address, 'anc_select')
 
     @property
     def device_info(self):

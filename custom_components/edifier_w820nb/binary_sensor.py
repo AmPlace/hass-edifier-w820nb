@@ -6,7 +6,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, entity_unique_id
 
 
 async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddEntitiesCallback):
@@ -15,13 +15,14 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddE
 
 class OnlineSensor(CoordinatorEntity, BinarySensorEntity):
     _attr_has_entity_name = True
-    _attr_unique_id = "w820nb_online"
+    
     _attr_name = "Online"
     _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
 
     def __init__(self, coord):
         super().__init__(coord)
         self.coord = coord
+        self._attr_unique_id = entity_unique_id(coord.address, 'online')
 
     @property
     def device_info(self):

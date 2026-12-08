@@ -7,7 +7,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, DEFAULT_NAME
+from .const import DOMAIN, DEFAULT_NAME, entity_unique_id
 from . import W820NbCoordinator
 
 # ANC mode 编码（命令审计 L2 确认，docs/command-audit.md）：
@@ -26,8 +26,11 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddE
 class _Base(CoordinatorEntity[W820NbCoordinator]):
     _attr_has_entity_name = True
 
+    _uid_key = "unknown"
+
     def __init__(self, coord):
         super().__init__(coord)
+        self._attr_unique_id = entity_unique_id(coord.address, self._uid_key)
 
     @property
     def device_info(self):
@@ -36,7 +39,7 @@ class _Base(CoordinatorEntity[W820NbCoordinator]):
 
 
 class W820Battery(_Base):
-    _attr_unique_id = "w820nb_battery"
+    _uid_key = "battery"
     _attr_name = "Battery"
     _attr_native_unit_of_measurement = PERCENTAGE
     _attr_device_class = SensorDeviceClass.BATTERY
@@ -48,18 +51,27 @@ class W820Battery(_Base):
 
 
 class W820Anc(_Base):
-    _attr_unique_id = "w820nb_anc_mode"
+    _uid_key = "anc_mode"
     _attr_name = "ANC mode"
+    _attr_icon = "mdi:headphones"
 
     @property
     def native_value(self):
         m = self.coordinator.data.anc_mode if self.coordinator.data else None
-        return MODES.get(m, f"unknown({m})") if m is not None else None
+        # 未知编码返回 None（不写 "unknown(x)" 字符串，避免污染状态历史）
+        return MODES.get(m) if m is not None else None
+
+    @property
+    def extra_state_attributes(self):
+        # 原始编码保留在属性里，便于诊断
+        m = self.coordinator.data.anc_mode if self.coordinator.data else None
+        return {"raw_mode": m} if m is not None else {}
 
 
 class W820Ambient(_Base):
-    _attr_unique_id = "w820nb_ambient"
+    _uid_key = "ambient"
     _attr_name = "Ambient level"
+    _attr_icon = "mdi:ear-hearing"
 
     @property
     def native_value(self):
@@ -67,8 +79,9 @@ class W820Ambient(_Base):
 
 
 class W820Firmware(_Base):
-    _attr_unique_id = "w820nb_firmware"
+    _uid_key = "firmware"
     _attr_name = "Firmware"
+    _attr_icon = "mdi:chip"
 
     @property
     def native_value(self):
@@ -76,8 +89,9 @@ class W820Firmware(_Base):
 
 
 class W820Game(_Base):
-    _attr_unique_id = "w820nb_game_mode"
+    _uid_key = "game_mode"
     _attr_name = "Game mode"
+    _attr_icon = "mdi:gamepad-variant"
 
     @property
     def native_value(self):
