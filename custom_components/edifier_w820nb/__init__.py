@@ -102,6 +102,20 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
 
     # ── 广播回调（B5: 加最小间隔，防广播风暴触发连接风暴）──────────
     def on_advertisement(self, info: BluetoothServiceInfoBleak, change: BluetoothChange):
+        # 设备自报 MAC 尾字节 bcba85f4（C8 命令回包亦证实为 ...BC:BA:85:F4）：
+        # 若某条广播的 manufacturer data 尾部匹配但地址与配置不同，
+        # 说明设备在用随机地址广播，直接采用广播地址（比配置值更可信）。
+        try:
+            mfg = getattr(info, "manufacturer_data", {}) or {}
+            for _mid, payload in mfg.items():
+                if bytes(payload).hex().lower().endswith("bcba85f4"):
+                    if info.address.upper() != self.address.upper():
+                        _LOGGER.info("按 mfg 尾字节认出设备地址变化 %s -> %s",
+                                     self.address, info.address.upper())
+                        self.address = info.address.upper()
+                    break
+        except Exception:  # noqa: BLE001 - 绝不让识别逻辑崩掉回调
+            pass
         was_offline = not self._adv_seen()
         self._last_seen = datetime.now()
         if not was_offline:
