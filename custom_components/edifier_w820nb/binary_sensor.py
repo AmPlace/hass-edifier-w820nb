@@ -30,5 +30,13 @@ class OnlineSensor(CoordinatorEntity, BinarySensorEntity):
                 "name": "EDIFIER W820NB", "manufacturer": "Edifier", "model": "W820NB"}
 
     @property
+    def available(self) -> bool:
+        # online 传感器本身永远可用：它就是用来表达"耳机能否连上"的
+        return True
+
+    @property
     def is_on(self):
-        return self.coord.is_online and bool(self.coord.last_update_success)
+        # 只看最近是否收到广播 + 是否有有效数据；单次 GATT 失败不应让
+        # 在线状态变 off（那属于瞬时读取失败，不是设备离线）
+        return self.coord.is_online and getattr(
+            self.coord.data, "battery_pct", None) is not None
