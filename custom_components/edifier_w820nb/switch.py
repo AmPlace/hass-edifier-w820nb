@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from homeassistant.components.switch import SwitchEntity
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -13,12 +14,13 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddE
     async_add_entities([GameSwitch(hass.data[DOMAIN][entry.entry_id])])
 
 
-class GameSwitch(SwitchEntity):
+class GameSwitch(CoordinatorEntity, SwitchEntity):
     _attr_has_entity_name = True
     _attr_unique_id = "w820nb_game_switch"
     _attr_name = "Game mode control"
 
     def __init__(self, coord):
+        super().__init__(coord)
         self.coord = coord
 
     @property

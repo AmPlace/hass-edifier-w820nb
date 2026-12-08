@@ -20,7 +20,7 @@ from bleak_retry_connector import (
     establish_connection,
 )
 
-from homeassistant.core import HomeAssistant, CALLBACK_TYPE
+from homeassistant.core import HomeAssistant
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -72,7 +72,8 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
         不做归一化；用户配置可能大小写不同，故逐个变体尝试。
         """
         addr = self.address
-        variants = {addr, addr.upper(), addr.lower()}
+        # 用有序列表（大写优先，与 HA/habluetooth 存储形式一致），避免 set 无序
+        variants = list(dict.fromkeys([addr.upper(), addr, addr.lower()]))
         for a in variants:
             if dev := async_ble_device_from_address(self.hass, a, connectable=True):
                 return dev
@@ -120,6 +121,11 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
             )
         self._last_seen = datetime.now()
 
+        # 清理该地址的陈旧连接（GATT 连接失败的常见解法，HA 官方推荐做法）
+        try:
+            await close_stale_connections_by_address(self.address)
+        except Exception as e:  # noqa: BLE001
+            _LOGGER.debug("清理陈旧连接失败（忽略）: %s", e)
         # 连接重试交给 bleak_retry_connector（内置 max_attempts=4），不在此重复嵌套
         return await self._read_once(dev)
 
@@ -131,27 +137,39 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
             )
             try:
                 got = Status()
-                seen: set[int] = set()
+                seen: set[int] = set()          # 已收到的应答 opcode
                 event = asyncio.Event()
 
                 def on_notify(_sender, data):
                     nonlocal got
-                    new = parse_notify(bytes(data), got)
-                    if new != got:
-                        got = new
-                        seen.add(bytes(data)[2] if len(data) > 2 else -1)
-                        event.set()
+                    raw = bytes(data)
+                    # 只接受 BB 帧；取 payload[0] 作 opcode（应答回显请求码）
+                    if len(raw) < 5 or raw[0] != 0xBB:
+                        return
+                    op = raw[2]
+                    got = parse_notify(raw, got)   # 无论值是否变化都解析
+                    seen.add(op)                    # 按 opcode 判定到达，不依赖值变化
+                    event.set()
 
                 await client.start_notify(NOTIFY_UUID, on_notify)
-                # B8: 逐条发命令并等待期望 opcode，超时兜底
-                for cmd in (CMD_BATTERY, CMD_ANC_AMBIENT, CMD_FIRMWARE, CMD_GAME):
+                # 逐条发命令，等待"该命令对应的 opcode"到达（而非任意帧/值变化）
+                for cmd, want_op in EXPECTED.items():
+                    if want_op in seen:            # 已收到（如聚合帧）则跳过
+                        continue
                     event.clear()
                     await client.write_gatt_char(
                         WRITE_UUID, build_request(cmd), response=False)
                     try:
-                        await asyncio.wait_for(event.wait(), NOTIFY_TIMEOUT_S)
+                        # 等到 event 被 set 且目标 opcode 确实已到
+                        deadline = asyncio.get_running_loop().time() + NOTIFY_TIMEOUT_S
+                        while want_op not in seen:
+                            remaining = deadline - asyncio.get_running_loop().time()
+                            if remaining <= 0:
+                                raise asyncio.TimeoutError
+                            await asyncio.wait_for(event.wait(), remaining)
+                            event.clear()
                     except asyncio.TimeoutError:
-                        _LOGGER.debug("命令 %s 等待应答超时", cmd)
+                        _LOGGER.debug("命令 %s(期望 opcode 0x%02x) 应答超时", cmd, want_op)
                 await client.stop_notify(NOTIFY_UUID)
 
                 if got.battery_pct is None:
@@ -178,8 +196,18 @@ class W820NbCoordinator(DataUpdateCoordinator[Status]):
                 max_attempts=CONNECT_ATTEMPTS, timeout=CONNECT_TIMEOUT_S,
             )
             try:
+                # 订阅后再写，收集应答用于确认设备已受理（不是盲等 0.5s）
+                ack = []
+                await client.start_notify(
+                    NOTIFY_UUID, lambda _s, d: ack.append(bytes(d)))
                 await client.write_gatt_char(WRITE_UUID, frame, response=False)
-                await asyncio.sleep(0.5)
+                for _ in range(10):
+                    if ack:
+                        break
+                    await asyncio.sleep(0.1)
+                if not ack:
+                    _LOGGER.warning("写命令已发送但未收到设备应答: %s", frame.hex())
+                await client.stop_notify(NOTIFY_UUID)
             finally:
                 await client.disconnect()
         except Exception as e:  # noqa: BLE001
@@ -204,7 +232,7 @@ PLATFORMS = ["sensor", "binary_sensor", "button", "select", "switch"]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry) -> bool:
-    address = entry.data[CONF_ADDRESS].lower()
+    address = entry.data[CONF_ADDRESS]   # 保留原样，由 _find_device 做大小写容错
     opts = {**entry.data, **entry.options}
     interval = int(opts.get(CONF_INTERVAL, DEFAULT_INTERVAL))
     low = int(opts.get(CONF_LOW_BATTERY, DEFAULT_LOW_BATTERY))
